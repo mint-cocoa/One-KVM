@@ -255,6 +255,9 @@ impl CaptureStream {
 
         let actual_fmt: V4l2rFormat = ioctl::s_fmt(&mut fd, (queue, &fmt))
             .map_err(|e| AppError::VideoError(format!("Failed to set device format: {}", e)))?;
+        if is_source_following && dv_mode.is_some() && !is_native_hdmirx {
+            set_full_frame_crop(&fd, actual_fmt.width, actual_fmt.height);
+        }
 
         let actual_resolution = Resolution::new(actual_fmt.width, actual_fmt.height);
         let actual_format = match PixelFormat::from_v4l2r(actual_fmt.pixelformat) {
@@ -1000,6 +1003,81 @@ fn dv_timings_signature(timings: &v4l2_dv_timings) -> Option<DvTimingsSignature>
     })
 }
 
+/// sysfs `resolution` attributes exported by HDMI-to-CSI bridges that do not
+/// implement DV timings (e.g. Lontium LT6911C on GL.iNet Comet RM1/RM10).
+/// Format: `1920x1080@60`, or `no signal` when unlocked.
+const SYSFS_BRIDGE_RESOLUTION_GLOB_DIR: &str = "/sys/bus/i2c/devices";
+
+fn sysfs_hdmi_bridge_mode() -> Option<DvTimingsMode> {
+    let entries = std::fs::read_dir(SYSFS_BRIDGE_RESOLUTION_GLOB_DIR).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
+        if !name.trim().to_ascii_lowercase().starts_with("lt6911") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(dir.join("resolution")).ok()?;
+        return parse_bridge_resolution(&raw);
+    }
+    None
+}
+
+fn parse_bridge_resolution(raw: &str) -> Option<DvTimingsMode> {
+    let raw = raw.trim();
+    let (geometry, fps) = match raw.split_once('@') {
+        Some((g, f)) => (g, f.trim().parse::<f64>().ok()),
+        None => (raw, None),
+    };
+    let (w, h) = geometry.split_once('x')?;
+    let width = w.trim().parse::<u32>().ok()?;
+    let height = h.trim().parse::<u32>().ok()?;
+    if width <= 64 || height <= 64 {
+        return None;
+    }
+    Some(DvTimingsMode {
+        width,
+        height,
+        fps,
+        signature: None,
+    })
+}
+
+/// Set the capture crop rectangle to the full frame (rkcif keeps a stale
+/// crop from the previous user otherwise).  Best effort.
+fn set_full_frame_crop(fd: &File, width: u32, height: u32) {
+    #[repr(C)]
+    struct V4l2Selection {
+        type_: u32,
+        target: u32,
+        flags: u32,
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        reserved: [u32; 9],
+    }
+    const VIDIOC_S_SELECTION: libc::c_ulong = 0xC040_565F;
+    const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+    const V4L2_SEL_TGT_CROP: u32 = 0;
+    let mut sel = V4l2Selection {
+        type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        target: V4L2_SEL_TGT_CROP,
+        flags: 0,
+        left: 0,
+        top: 0,
+        width,
+        height,
+        reserved: [0; 9],
+    };
+    use std::os::fd::AsRawFd;
+    let ret = unsafe { libc::ioctl(fd.as_raw_fd(), VIDIOC_S_SELECTION as _, &mut sel) };
+    if ret < 0 {
+        debug!("S_SELECTION crop {}x{} failed: {}", width, height, io::Error::last_os_error());
+    } else {
+        debug!("S_SELECTION crop set to {}x{}", width, height);
+    }
+}
+
 /// Probe DV timings from the source and latch them into the driver.
 ///
 /// Mirrors PiKVM/ustreamer's `src_hdmi_open_sequence`:
@@ -1019,6 +1097,16 @@ fn probe_dv_timings(fd: &File, apply: bool) -> Result<DvTimingsMode> {
     let timings: v4l2_dv_timings = match ioctl::query_dv_timings(fd) {
         Ok(t) => t,
         Err(err) => {
+            // GL.iNet Comet (LT6911C on rkcif): the video node has no DV
+            // timings ioctl (ENOTTY).  The bridge driver exposes the locked
+            // input geometry in sysfs instead.
+            if let Some(mode) = sysfs_hdmi_bridge_mode() {
+                info!(
+                    "QUERY_DV_TIMINGS unavailable ({}); using sysfs bridge resolution {}x{} @ {:?}",
+                    err, mode.width, mode.height, mode.fps
+                );
+                return Ok(mode);
+            }
             let status = match &err {
                 QueryDvTimingsError::NoLink => SignalStatus::NoCable,
                 QueryDvTimingsError::UnstableSignal => SignalStatus::NoSync,
