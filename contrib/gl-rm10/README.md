@@ -77,14 +77,52 @@ Revert to stock:
 
 ## What `mode.sh enable` changes
 
-- Adds a one-line guard to `/etc/init.d/S50usbdevice.sh`, `S50kvmd-otg`,
-  `S98kvmd` so they skip `start` while `/userdata/onekvm/enabled` exists.
+- Adds a one-line guard to these init scripts so `start`, `restart` and
+  `reload` are skipped while `/userdata/onekvm/enabled` exists (`restart` must
+  be blocked too, because `gl_kvm_monitor` restarts the GUI):
+
+  | Script | What it is |
+  |---|---|
+  | `S50usbdevice.sh`, `S50kvmd-otg` | GL USB gadget (would hold all 4 HID slots) |
+  | `S98kvmd`, `S98kvmd-media`, `S99kvmd-janus` | GL kvmd / media / Janus |
+  | `S99rkipc` | Rockchip IPC daemon (holds VENC and DRM, resets the UDC) |
+  | `S99gl-cloud`, `S99gl-pion` | GL cloud / remote access |
+  | `S39gl-kvm-gui` | stock touchscreen UI, replaced by `onekvm-panel.py` |
+
   Originals are backed up to `/userdata/onekvm/orig/`.
 - Installs `/etc/kvmd/user/scripts/S90onekvm` (run by the stock `S99custom`),
-  which sends `SIGUSR1` to `lt86102sxe_setup` to route HD IN to the capture
-  chip and supervises `one-kvm`.
+  which
+  1. loads the `kmpp`/`rockit` modules (`kvmd-load-rockit-modules`) — they
+     provide `/dev/mpp_service`; without it One-KVM falls back to `libx264`,
+  2. sends `SIGUSR1` to `lt86102sxe_setup` to route HD IN to the capture chip,
+  3. supervises `one-kvm` and `onekvm-panel.py`.
+
+Kept running: `gl_kvm_monitor` (network/AP/NTP), `lt86102sxe_setup`, connman,
+Tailscale. With the stock stack skipped, used RAM after boot drops from about
+218 MB to about 110 MB.
 
 All of it is on the `/userdata` overlay. A firmware update may reset it.
+
+## Front touchscreen (`onekvm-panel.py`)
+
+Replacement for `gl_kvm_gui`, using the Python 3 / Pillow / numpy already in
+the stock rootfs and the stock Noto CJK fonts.
+
+- Display: 180x456 MIPI-DSI panel exposed as `/dev/fb0` (BGRA). The UI is drawn
+  at 456x180 landscape and rotated 90° CCW, matching the stock orientation.
+- Touch: SPD2010 on `/dev/input/event0`, read as raw `input_event`s
+  (python-evdev fails on this device's strings).
+- Status page: network icon, clock, IP address, and tiles for K&M (UDC state),
+  HD-IN (LT6911C resolution), HD-OUT (LT86102 output), STREAM (rkcif fps).
+- Tap: switches to a details page (web UI URL, Ethernet / Wi-Fi / Tailscale
+  IPs, uptime, temperature, memory) and back.
+- Backlight turns off after 120 s idle (`PANEL_IDLE_OFF`); a tap wakes it.
+
+Install with the other files:
+
+```sh
+scp contrib/gl-rm10/onekvm-panel.py root@<rm10>:/userdata/onekvm/
+```
 
 ## Caveats
 
